@@ -1,0 +1,531 @@
+#![deny(warnings)]
+
+use std::{collections::HashMap};
+
+
+use log::LevelFilter;
+use std::io::Write;
+use chrono::Local;
+use env_logger::Builder;
+use warp::{Filter, Rejection, Reply};
+
+extern crate log;
+
+/// Path to the firmware image the device downloads over OTA.
+const FIRMWARE_BIN_PATH: &str = "firmware/rust-motor.bin";
+/// Path to a text file holding the latest firmware version string.
+const FIRMWARE_VERSION_PATH: &str = "firmware/version.txt";
+/// Path to the hex-encoded Ed25519 signature of the firmware image.
+const FIRMWARE_SIG_PATH: &str = "firmware/rust-motor.sig";
+
+/// Rejection raised when an upload request fails Basic authentication.
+#[derive(Debug)]
+struct Unauthorized;
+impl warp::reject::Reject for Unauthorized {}
+
+/// Validate an `Authorization: Basic <base64(user:pass)>` header against the
+/// `OTA_USER` / `OTA_PASS` environment variables. Fails closed: if either env
+/// var is unset/empty, all uploads are rejected.
+fn check_basic_auth(header: Option<&str>) -> bool {
+    use base64::Engine;
+
+    let expected_user = std::env::var("OTA_USER").unwrap_or_default();
+    let expected_pass = std::env::var("OTA_PASS").unwrap_or_default();
+    if expected_user.is_empty() || expected_pass.is_empty() {
+        log::warn!("Upload rejected: OTA_USER / OTA_PASS not configured");
+        return false;
+    }
+
+    let Some(value) = header.and_then(|h| h.strip_prefix("Basic ")) else {
+        return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(value.trim()) else {
+        return false;
+    };
+    let Ok(creds) = String::from_utf8(decoded) else {
+        return false;
+    };
+    let Some((user, pass)) = creds.split_once(':') else {
+        return false;
+    };
+    user == expected_user && pass == expected_pass
+}
+
+/// Filter that requires valid Basic auth, extracting nothing on success.
+fn require_auth() -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::header::optional::<String>("authorization")
+        .and_then(|auth: Option<String>| async move {
+            if check_basic_auth(auth.as_deref()) {
+                Ok::<(), Rejection>(())
+            } else {
+                Err(warp::reject::custom(Unauthorized))
+            }
+        })
+        .untuple_one()
+}
+
+/// Rejection raised when a device request is missing/has a bad device token.
+#[derive(Debug)]
+struct DeviceUnauthorized;
+impl warp::reject::Reject for DeviceUnauthorized {}
+
+/// Validate the `X-Device-Token` header against the `DEVICE_TOKEN` env var.
+/// Fails closed: if `DEVICE_TOKEN` is unset/empty, all device requests are rejected.
+fn check_device_token(header: Option<&str>) -> bool {
+    let expected = std::env::var("DEVICE_TOKEN").unwrap_or_default();
+    if expected.is_empty() {
+        log::warn!("Device request rejected: DEVICE_TOKEN not configured");
+        return false;
+    }
+    header == Some(expected.as_str())
+}
+
+/// Filter that requires a valid device token, extracting nothing on success.
+fn require_device_token() -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::header::optional::<String>("x-device-token")
+        .and_then(|token: Option<String>| async move {
+            if check_device_token(token.as_deref()) {
+                Ok::<(), Rejection>(())
+            } else {
+                Err(warp::reject::custom(DeviceUnauthorized))
+            }
+        })
+        .untuple_one()
+}
+
+#[tokio::main]
+async fn main() {
+    Builder::new()
+        .format(|buf, record| {
+            writeln!(buf,
+                "{} [{}] - {}",
+                Local::now().format("%Y-%m-%dT%H:%M:%S"),
+                record.level(),
+                record.args()
+            )
+        })
+        .filter(None, LevelFilter::Info)
+        .init();
+    log::info!("Starting process..");
+
+    // Device-facing endpoints all require a valid X-Device-Token header.
+    let status_endpoint = warp::path!("status")
+        .and(warp::post())
+        .and(require_device_token())
+        .and(warp::body::json())
+        .and_then(handle_post_user);
+
+    let command_endpoint = warp::path!("actions")
+        .and(warp::get())
+        .and(require_device_token())
+        .and_then(handle_queued_actions);
+
+    let firmware_version_endpoint = warp::path!("firmware" / "version")
+        .and(warp::get())
+        .and(require_device_token())
+        .and_then(handle_firmware_version);
+
+    let firmware_bin_endpoint = warp::path!("firmware" / "bin")
+        .and(warp::get())
+        .and(require_device_token())
+        .and_then(handle_firmware_bin);
+
+    let firmware_signature_endpoint = warp::path!("firmware" / "signature")
+        .and(warp::get())
+        .and(require_device_token())
+        .and_then(handle_firmware_signature);
+
+    // Upload a new image: POST /firmware/upload?version=X.Y.Z with the raw .bin
+    // as the request body. Stores it and updates the advertised version.
+    let firmware_upload_endpoint = warp::path!("firmware" / "upload")
+        .and(warp::post())
+        .and(require_auth())
+        .and(warp::query::<HashMap<String, String>>())
+        .and(warp::body::content_length_limit(8 * 1024 * 1024))
+        .and(warp::body::bytes())
+        .and_then(handle_firmware_upload);
+
+    // Camera snapshot from the device: POST /snapshot?w=160&h=120 with raw
+    // RGB565 pixel data as the body. Saved + converted to PNG under snapshots/.
+    let snapshot_endpoint = warp::path!("snapshot")
+        .and(warp::post())
+        .and(require_device_token())
+        .and(warp::query::<HashMap<String, String>>())
+        .and(warp::body::content_length_limit(4 * 1024 * 1024))
+        .and(warp::body::bytes())
+        .and_then(handle_snapshot);
+
+    let cors = warp::cors()
+        .allow_any_origin()
+        .allow_methods(vec!["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+        .allow_headers(vec!["Content-Type", "Access-Control-Allow-Origin", "X-Device-Token"]);
+
+    let options = warp::options().map(warp::reply);
+
+    let routes = status_endpoint
+        .or(command_endpoint)
+        .or(firmware_version_endpoint)
+        .or(firmware_bin_endpoint)
+        .or(firmware_signature_endpoint)
+        .or(firmware_upload_endpoint)
+        .or(snapshot_endpoint)
+        .or(options)
+        .with(cors)
+        .recover(handle_rejection);
+
+    log::info!("Serving on 3030.");
+    warp::serve(routes).run(([0, 0, 0, 0], 3030)).await;
+}
+
+async fn handle_rejection(err: Rejection) -> Result<impl Reply, Rejection> {
+    if err.find::<Unauthorized>().is_some() {
+        let response = warp::http::Response::builder()
+            .status(warp::http::StatusCode::UNAUTHORIZED)
+            .header("WWW-Authenticate", "Basic realm=\"rust-motor-ota\"")
+            .header("Access-Control-Allow-Origin", "*")
+            .body("Unauthorized")
+            .unwrap();
+        Ok(response)
+    } else if err.find::<DeviceUnauthorized>().is_some() {
+        let response = warp::http::Response::builder()
+            .status(warp::http::StatusCode::UNAUTHORIZED)
+            .header("Access-Control-Allow-Origin", "*")
+            .body("Invalid or missing device token")
+            .unwrap();
+        Ok(response)
+    } else if err.is_not_found() {
+        let response = warp::http::Response::builder()
+            .status(warp::http::StatusCode::NOT_FOUND)
+            .header("Access-Control-Allow-Origin", "*") // ✅ Add CORS header
+            .body("Not Found")
+            .unwrap();
+        Ok(response)
+    } else {
+        let response = warp::http::Response::builder()
+            .status(warp::http::StatusCode::BAD_REQUEST)
+            .header("Access-Control-Allow-Origin", "*") // ✅ Add CORS header
+            .body("Something went wrong")
+            .unwrap();
+        Ok(response)
+    }
+}
+
+async fn handle_queued_actions() -> Result<impl Reply, Rejection> {
+    Ok(warp::reply::with_status("", warp::http::StatusCode::OK))
+}
+
+async fn handle_post_user(body: HashMap<String, String>) -> Result<impl Reply, Rejection> {
+    log::info!("Status update: {:#?}", body);
+    Ok(warp::reply::with_status("", warp::http::StatusCode::OK))
+}
+
+/// Latest firmware version the device should be running, read fresh each request
+/// from `firmware/version.txt` so it can be updated without restarting.
+async fn handle_firmware_version() -> Result<impl Reply, Rejection> {
+    let version = std::fs::read_to_string(FIRMWARE_VERSION_PATH)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "0.0.0".to_string());
+    log::info!("Serving firmware version: {}", version);
+    let response = warp::http::Response::builder()
+        .status(warp::http::StatusCode::OK)
+        .header("Content-Type", "text/plain")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(version)
+        .unwrap();
+    Ok(response)
+}
+
+/// Store an uploaded firmware image and bump the advertised version.
+/// `POST /firmware/upload?version=X.Y.Z` with the raw `.bin` as the body.
+async fn handle_firmware_upload(
+    query: HashMap<String, String>,
+    body: bytes::Bytes,
+) -> Result<impl Reply, Rejection> {
+    let version = match query.get("version").map(|v| v.trim()) {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => return Ok(plain_response(
+            warp::http::StatusCode::BAD_REQUEST,
+            "missing or empty ?version= query parameter".to_string(),
+        )),
+    };
+
+    // A 64-byte Ed25519 signature, hex-encoded (128 chars). We don't hold the
+    // signing key here (offline signing); we just validate the shape and store.
+    let signature = match query.get("signature").map(|s| s.trim()) {
+        Some(s) if s.len() == 128 && hex::decode(s).is_ok() => s.to_lowercase(),
+        _ => return Ok(plain_response(
+            warp::http::StatusCode::BAD_REQUEST,
+            "missing or malformed ?signature= (expected 128 hex chars)".to_string(),
+        )),
+    };
+
+    if let Err(e) = std::fs::create_dir_all("firmware") {
+        log::error!("Could not create firmware dir: {}", e);
+        return Ok(plain_response(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create firmware dir".to_string(),
+        ));
+    }
+    if let Err(e) = std::fs::write(FIRMWARE_BIN_PATH, &body) {
+        log::error!("Could not write firmware image: {}", e);
+        return Ok(plain_response(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "could not write firmware image".to_string(),
+        ));
+    }
+    if let Err(e) = std::fs::write(FIRMWARE_SIG_PATH, &signature) {
+        log::error!("Could not write signature file: {}", e);
+        return Ok(plain_response(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "could not write signature file".to_string(),
+        ));
+    }
+    if let Err(e) = std::fs::write(FIRMWARE_VERSION_PATH, format!("{}\n", version)) {
+        log::error!("Could not write version file: {}", e);
+        return Ok(plain_response(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "could not write version file".to_string(),
+        ));
+    }
+
+    log::info!("Stored firmware {} ({} bytes) + signature", version, body.len());
+    Ok(plain_response(
+        warp::http::StatusCode::OK,
+        format!("stored firmware {} ({} bytes)", version, body.len()),
+    ))
+}
+
+/// Receive a raw RGB565 camera frame and save it as both raw bytes and a PNG
+/// under snapshots/. Body length must be w*h*2. Timestamps the filenames.
+async fn handle_snapshot(
+    query: HashMap<String, String>,
+    body: bytes::Bytes,
+) -> Result<impl Reply, Rejection> {
+    let w: u32 = query.get("w").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let h: u32 = query.get("h").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let expected = w as usize * h as usize * 2;
+    if w == 0 || h == 0 || body.len() != expected {
+        return Ok(plain_response(
+            warp::http::StatusCode::BAD_REQUEST,
+            format!("expected w*h*2 bytes (w={} h={} -> {}), got {}", w, h, expected, body.len()),
+        ));
+    }
+
+    if let Err(e) = std::fs::create_dir_all("snapshots") {
+        log::error!("Could not create snapshots dir: {}", e);
+        return Ok(plain_response(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create snapshots dir".to_string(),
+        ));
+    }
+
+    let ts = Local::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+    // Keep the raw bytes too — handy for debugging byte order / color issues.
+    let _ = std::fs::write(format!("snapshots/{}.rgb565", ts), &body);
+
+    let img = decode_rgb565_decomb(&body, w, h);
+
+    // Optional tiling: the device can split a higher-resolution frame into a
+    // gx*gy grid of (w*h) tiles and upload each with its qx,qy index; we stitch
+    // them into one composite server-side. gx/gy default to 1 (a plain full frame).
+    let gx: u32 = query.get("gx").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+    let gy: u32 = query.get("gy").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+    let qx: u32 = query.get("qx").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let qy: u32 = query.get("qy").and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    // Always save the individual tile/frame PNG (handy for debugging).
+    if let Err(e) = img.save(format!("snapshots/{}.png", ts)) {
+        log::error!("Could not save PNG: {}", e);
+        return Ok(plain_response(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save png".to_string(),
+        ));
+    }
+
+    if gx <= 1 && gy <= 1 {
+        log::info!("Saved snapshot {}.png ({}x{})", ts, w, h);
+        return Ok(plain_response(
+            warp::http::StatusCode::OK,
+            format!("saved {}.png ({}x{})", ts, w, h),
+        ));
+    }
+
+    // Tiled mode: place this tile into the shared composite canvas.
+    let Some(composite) = place_tile(&img, gx, gy, qx, qy, w, h) else {
+        return Ok(plain_response(
+            warp::http::StatusCode::OK,
+            format!("saved tile {}.png but qx={} qy={} out of {}x{} grid", ts, qx, qy, gx, gy),
+        ));
+    };
+    // Save the (possibly partial) composite live; the final tile also gets a
+    // timestamped copy.
+    let _ = composite.save("snapshots/composite-latest.png");
+    let last = qx + 1 == gx && qy + 1 == gy;
+    if last {
+        let _ = composite.save(format!("snapshots/{}-composite.png", ts));
+        log::info!("Saved composite {}-composite.png ({}x{})", ts, gx * w, gy * h);
+    }
+    Ok(plain_response(
+        warp::http::StatusCode::OK,
+        format!(
+            "tile qx={} qy={} placed{}",
+            qx, qy,
+            if last { " — composite complete" } else { "" }
+        ),
+    ))
+}
+
+/// RGB565 -> RGB888 with per-line byte-swap auto-correction. The OV7670 outputs
+/// big-endian RGB565, but the ESP32 I2S capture slips the 16-bit byte framing by
+/// one byte each line (PCLK keeps toggling through HBLANK), so every *other* line
+/// comes out byte-swapped — "a different colour on every second line". Which
+/// parity is swapped can differ frame to frame, so we decode big-endian, and also
+/// with the even and odd rows swapped, and keep whichever has the smoothest
+/// line-to-line colour (the wrong phase leaves a strong vertical comb).
+fn decode_rgb565_decomb(body: &[u8], w: u32, h: u32) -> image::RgbImage {
+    // mode -1 = no swap, 0 = swap even rows, 1 = swap odd rows
+    let decode = |mode: i32| -> image::RgbImage {
+        let mut img = image::RgbImage::new(w, h);
+        for y in 0..h {
+            let swap = mode >= 0 && (y % 2) as i32 == mode;
+            for x in 0..w {
+                let i = ((y * w + x) * 2) as usize;
+                let px = if swap {
+                    u16::from_le_bytes([body[i], body[i + 1]])
+                } else {
+                    u16::from_be_bytes([body[i], body[i + 1]])
+                };
+                let r5 = (px >> 11) & 0x1f;
+                let g6 = (px >> 5) & 0x3f;
+                let b5 = px & 0x1f;
+                let r = ((r5 << 3) | (r5 >> 2)) as u8;
+                let g = ((g6 << 2) | (g6 >> 4)) as u8;
+                let b = ((b5 << 3) | (b5 >> 2)) as u8;
+                img.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+        }
+        img
+    };
+    // Roughness = total squared colour difference between vertically adjacent
+    // pixels; the correct decode minimises it (the comb is high-frequency vertical).
+    let roughness = |img: &image::RgbImage| -> u64 {
+        let mut sum = 0u64;
+        for y in 1..h {
+            for x in 0..w {
+                let a = img.get_pixel(x, y).0;
+                let b = img.get_pixel(x, y - 1).0;
+                for c in 0..3 {
+                    let d = a[c] as i64 - b[c] as i64;
+                    sum += (d * d) as u64;
+                }
+            }
+        }
+        sum
+    };
+    [-1, 0, 1]
+        .into_iter()
+        .map(decode)
+        .min_by_key(roughness)
+        .unwrap()
+}
+
+/// Shared stitch canvas for tiled captures.
+struct Composite {
+    gx: u32,
+    gy: u32,
+    tile_w: u32,
+    tile_h: u32,
+    img: image::RgbImage,
+}
+static COMPOSITE: std::sync::LazyLock<std::sync::Mutex<Option<Composite>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Place a tile into the shared composite canvas, returning the current canvas.
+/// A fresh canvas is started when the (0,0) tile arrives or the grid/tile size
+/// changes, so a new capture sweep overwrites the previous one cleanly.
+fn place_tile(
+    tile: &image::RgbImage,
+    gx: u32,
+    gy: u32,
+    qx: u32,
+    qy: u32,
+    w: u32,
+    h: u32,
+) -> Option<image::RgbImage> {
+    if qx >= gx || qy >= gy {
+        return None;
+    }
+    let mut guard = COMPOSITE.lock().unwrap();
+    let needs_new = match guard.as_ref() {
+        Some(c) => {
+            c.gx != gx || c.gy != gy || c.tile_w != w || c.tile_h != h || (qx == 0 && qy == 0)
+        }
+        None => true,
+    };
+    if needs_new {
+        *guard = Some(Composite {
+            gx,
+            gy,
+            tile_w: w,
+            tile_h: h,
+            img: image::RgbImage::new(gx * w, gy * h),
+        });
+    }
+    let c = guard.as_mut().unwrap();
+    for ty in 0..h {
+        for tx in 0..w {
+            let p = *tile.get_pixel(tx, ty);
+            c.img.put_pixel(qx * w + tx, qy * h + ty, p);
+        }
+    }
+    Some(c.img.clone())
+}
+
+/// Serve the hex-encoded Ed25519 signature of the current firmware image.
+async fn handle_firmware_signature() -> Result<impl Reply, Rejection> {
+    match std::fs::read_to_string(FIRMWARE_SIG_PATH) {
+        Ok(sig) => Ok(plain_response(warp::http::StatusCode::OK, sig.trim().to_string())),
+        Err(e) => {
+            log::warn!("Signature not available at {}: {}", FIRMWARE_SIG_PATH, e);
+            Ok(plain_response(
+                warp::http::StatusCode::NOT_FOUND,
+                "signature not found".to_string(),
+            ))
+        }
+    }
+}
+
+/// Build a plain-text response with the CORS header the device/clients expect.
+fn plain_response(status: warp::http::StatusCode, body: String) -> warp::http::Response<String> {
+    warp::http::Response::builder()
+        .status(status)
+        .header("Content-Type", "text/plain")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(body)
+        .unwrap()
+}
+
+/// Serve the raw firmware image for the device to stream into its OTA slot.
+async fn handle_firmware_bin() -> Result<impl Reply, Rejection> {
+    match std::fs::read(FIRMWARE_BIN_PATH) {
+        Ok(bytes) => {
+            log::info!("Serving firmware image ({} bytes)", bytes.len());
+            let response = warp::http::Response::builder()
+                .status(warp::http::StatusCode::OK)
+                .header("Content-Type", "application/octet-stream")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(bytes)
+                .unwrap();
+            Ok(response)
+        }
+        Err(e) => {
+            log::warn!("Firmware image not available at {}: {}", FIRMWARE_BIN_PATH, e);
+            let response = warp::http::Response::builder()
+                .status(warp::http::StatusCode::NOT_FOUND)
+                .header("Access-Control-Allow-Origin", "*")
+                .body(b"firmware not found".to_vec())
+                .unwrap();
+            Ok(response)
+        }
+    }
+}

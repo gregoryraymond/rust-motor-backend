@@ -1,0 +1,18 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build-host",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": [
+                "build",
+                "--target", "x86_64-pc-windows-msvc",
+                "--bin", "rust-motor-backend"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"],
+            "group": "build"
+        }
+    ]
+}

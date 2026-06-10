@@ -1,0 +1,4 @@
+# Firmware images are build artifacts, not source. Drop the OTA binary here as
+# rust-motor.bin (see repo README / OTA workflow).
+*.bin
+*.sig

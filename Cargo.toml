@@ -1,0 +1,17 @@
+[package]
+name = "rust-motor-backend"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+chrono = "0.4.42"
+ed25519-compact = "2"
+hex = "0.4"
+image = "0.25"
+env_logger = "0.11.8"
+log = "0.4.28"
+pretty_env_logger = "0.5.0"
+tokio = { version = "1", features=["full"] }
+warp = { version = "0.4", features = ["server"] }

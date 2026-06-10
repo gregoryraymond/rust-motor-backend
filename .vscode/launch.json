@@ -1,0 +1,15 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug rust-motor-backend (host)",
+            "program": "${workspaceFolder}/target/x86_64-pc-windows-msvc/debug/rust-motor-backend.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env",
+            "preLaunchTask": "build-host"
+        }
+    ]
+}
