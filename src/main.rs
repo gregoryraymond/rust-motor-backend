@@ -235,7 +235,19 @@ static LATEST_STATUS: std::sync::LazyLock<std::sync::Mutex<Option<HashMap<String
 async fn handle_post_user(body: HashMap<String, String>) -> Result<impl Reply, Rejection> {
     log::info!("Status update: {:#?}", body);
     *LATEST_STATUS.lock().unwrap() = Some(body);
+    write_latest_overlay();
     Ok(warp::reply::with_status("", warp::http::StatusCode::OK))
+}
+
+/// Render the overlay (latest composite + latest status) and bake it into
+/// snapshots/latest-overlay.png, so it can be opened as a plain file — the same
+/// image GET /latest.png renders on the fly. Best-effort.
+fn write_latest_overlay() {
+    if let Some(png) = render_latest_overlay() {
+        if let Err(e) = std::fs::write("snapshots/latest-overlay.png", png) {
+            log::warn!("Could not write latest-overlay.png: {}", e);
+        }
+    }
 }
 
 /// Human-readable lines summarising the latest status map, in display order.
@@ -502,6 +514,8 @@ async fn handle_snapshot(
     if last {
         let _ = composite.save(format!("snapshots/{}-composite.png", ts));
         log::info!("Saved composite {}-composite.png ({}x{})", ts, gx * w, gy * h);
+        // Refresh the baked overlay so latest-overlay.png shows the new photo.
+        write_latest_overlay();
     }
     Ok(plain_response(
         warp::http::StatusCode::OK,
