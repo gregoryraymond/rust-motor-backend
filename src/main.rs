@@ -250,6 +250,34 @@ fn write_latest_overlay() {
     }
 }
 
+/// Rough state-of-charge (%) from pack millivolts for 3x NiMH. NiMH has a flat
+/// discharge curve (and the reading is taken under load), so this is only a
+/// coarse estimate — piecewise-linear over approximate anchor points.
+fn battery_percent(mv: u32) -> u32 {
+    const CURVE: &[(u32, u32)] = &[
+        (3100, 0),
+        (3300, 10),
+        (3400, 20),
+        (3500, 30),
+        (3600, 45),
+        (3700, 60),
+        (3850, 75),
+        (4000, 90),
+        (4200, 100),
+    ];
+    if mv <= CURVE[0].0 {
+        return 0;
+    }
+    for w in CURVE.windows(2) {
+        let (lo_mv, lo_p) = w[0];
+        let (hi_mv, hi_p) = w[1];
+        if mv <= hi_mv {
+            return lo_p + (mv - lo_mv) * (hi_p - lo_p) / (hi_mv - lo_mv);
+        }
+    }
+    100
+}
+
 /// Human-readable lines summarising the latest status map, in display order.
 /// Only includes fields that are actually present.
 fn status_lines(status: Option<&HashMap<String, String>>) -> Vec<String> {
@@ -265,7 +293,12 @@ fn status_lines(status: Option<&HashMap<String, String>>) -> Vec<String> {
             .get("battery_low")
             .map(|b| b.eq_ignore_ascii_case("true") || b == "1")
             .unwrap_or(false);
-        lines.push(format!("batt: {} mV{}", v, if low { "  LOW" } else { "" }));
+        let pct = v
+            .parse::<u32>()
+            .ok()
+            .map(|mv| format!(" ~{}%", battery_percent(mv)))
+            .unwrap_or_default();
+        lines.push(format!("batt: {} mV{}{}", v, pct, if low { "  LOW" } else { "" }));
     }
     if let Some(v) = s.get("temp_c") {
         lines.push(format!("temp: {} C", v));
