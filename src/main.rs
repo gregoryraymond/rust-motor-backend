@@ -8,8 +8,15 @@ use std::io::Write;
 use chrono::Local;
 use env_logger::Builder;
 use warp::{Filter, Rejection, Reply};
+use ab_glyph::{FontRef, PxScale};
+use imageproc::drawing::{draw_text_mut, text_size};
 
 extern crate log;
+
+/// Path to the latest stitched composite snapshot on disk.
+const COMPOSITE_LATEST_PATH: &str = "snapshots/composite-latest.png";
+/// Embedded TTF used to draw the status overlay. Tuffy is public domain.
+const FONT_DATA: &[u8] = include_bytes!("../assets/Tuffy.ttf");
 
 /// Path to the firmware image the device downloads over OTA.
 const FIRMWARE_BIN_PATH: &str = "firmware/rust-motor.bin";
@@ -155,6 +162,11 @@ async fn main() {
         .and(warp::body::bytes())
         .and_then(handle_snapshot);
 
+    // User-facing: the latest snapshot with the current status overlaid as text.
+    let latest_png_endpoint = warp::path!("latest.png")
+        .and(warp::get())
+        .and_then(handle_latest_png);
+
     let cors = warp::cors()
         .allow_any_origin()
         .allow_methods(vec!["GET", "POST", "PUT", "DELETE", "OPTIONS"])
@@ -169,6 +181,7 @@ async fn main() {
         .or(firmware_signature_endpoint)
         .or(firmware_upload_endpoint)
         .or(snapshot_endpoint)
+        .or(latest_png_endpoint)
         .or(options)
         .with(cors)
         .recover(handle_rejection);
@@ -214,9 +227,130 @@ async fn handle_queued_actions() -> Result<impl Reply, Rejection> {
     Ok(warp::reply::with_status("", warp::http::StatusCode::OK))
 }
 
+/// Most recent telemetry map received on `POST /status`, shared so the overlay
+/// renderer can stamp it onto the latest snapshot. Mirrors the `COMPOSITE` pattern.
+static LATEST_STATUS: std::sync::LazyLock<std::sync::Mutex<Option<HashMap<String, String>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
 async fn handle_post_user(body: HashMap<String, String>) -> Result<impl Reply, Rejection> {
     log::info!("Status update: {:#?}", body);
+    *LATEST_STATUS.lock().unwrap() = Some(body);
     Ok(warp::reply::with_status("", warp::http::StatusCode::OK))
+}
+
+/// Human-readable lines summarising the latest status map, in display order.
+/// Only includes fields that are actually present.
+fn status_lines(status: Option<&HashMap<String, String>>) -> Vec<String> {
+    let Some(s) = status else {
+        return vec!["no status received yet".to_string()];
+    };
+    let mut lines = Vec::new();
+    if let Some(v) = s.get("position") {
+        lines.push(format!("pos:  {}", v));
+    }
+    if let Some(v) = s.get("battery_mv") {
+        let low = s
+            .get("battery_low")
+            .map(|b| b.eq_ignore_ascii_case("true") || b == "1")
+            .unwrap_or(false);
+        lines.push(format!("batt: {} mV{}", v, if low { "  LOW" } else { "" }));
+    }
+    if let Some(v) = s.get("temp_c") {
+        lines.push(format!("temp: {} C", v));
+    }
+    if let Some(v) = s.get("humidity_pct") {
+        lines.push(format!("hum:  {} %", v));
+    }
+    if let Some(v) = s.get("time") {
+        lines.push(format!("time: {}", v));
+    }
+    if lines.is_empty() {
+        lines.push("status: (no displayable fields)".to_string());
+    }
+    lines
+}
+
+/// Darken a rectangle in-place by blending toward black, giving the overlay text
+/// a legible semi-transparent backdrop. Coordinates are clamped to the image.
+fn darken_rect(img: &mut image::RgbImage, x: i32, y: i32, w: i32, h: i32, alpha: f32) {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    for yy in y.max(0)..(y + h).min(ih) {
+        for xx in x.max(0)..(x + w).min(iw) {
+            let p = img.get_pixel_mut(xx as u32, yy as u32);
+            for c in 0..3 {
+                p[c] = (p[c] as f32 * (1.0 - alpha)) as u8;
+            }
+        }
+    }
+}
+
+/// Load the latest composite, draw the current status as a few lines of text over
+/// a dark box in the top-left corner, and return the result encoded as PNG bytes.
+/// Returns `None` if no composite exists yet.
+fn render_latest_overlay() -> Option<Vec<u8>> {
+    let mut img = image::open(COMPOSITE_LATEST_PATH).ok()?.to_rgb8();
+
+    let lines = {
+        let guard = LATEST_STATUS.lock().unwrap();
+        status_lines(guard.as_ref())
+    };
+
+    let font = FontRef::try_from_slice(FONT_DATA).expect("embedded font is valid");
+    let scale_px = (img.height() as f32 * 0.06).clamp(13.0, 36.0);
+    let scale = PxScale::from(scale_px);
+    let pad = 6i32;
+    let gap = (scale_px * 0.30) as i32;
+
+    let mut text_w = 0i32;
+    let mut line_h = 0i32;
+    for line in &lines {
+        let (w, lh) = text_size(scale, &font, line);
+        text_w = text_w.max(w as i32);
+        line_h = line_h.max(lh as i32);
+    }
+    let n = lines.len() as i32;
+    let box_w = text_w + pad * 2;
+    let box_h = n * line_h + (n - 1).max(0) * gap + pad * 2;
+
+    let ox = 4i32;
+    let oy = 4i32;
+    darken_rect(&mut img, ox, oy, box_w, box_h, 0.55);
+
+    let mut y = oy + pad;
+    for line in &lines {
+        draw_text_mut(&mut img, image::Rgb([255, 255, 255]), ox + pad, y, scale, &font, line);
+        y += line_h + gap;
+    }
+
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+    Some(buf.into_inner())
+}
+
+/// Render the latest snapshot with the status overlay and serve it as a PNG.
+/// 404s when no composite snapshot has been produced yet.
+async fn handle_latest_png() -> Result<impl Reply, Rejection> {
+    match render_latest_overlay() {
+        Some(bytes) => {
+            log::info!("Serving latest.png overlay ({} bytes)", bytes.len());
+            let response = warp::http::Response::builder()
+                .status(warp::http::StatusCode::OK)
+                .header("Content-Type", "image/png")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(bytes)
+                .unwrap();
+            Ok(response)
+        }
+        None => {
+            let response = warp::http::Response::builder()
+                .status(warp::http::StatusCode::NOT_FOUND)
+                .header("Access-Control-Allow-Origin", "*")
+                .body(b"no composite snapshot available yet".to_vec())
+                .unwrap();
+            Ok(response)
+        }
+    }
 }
 
 /// Latest firmware version the device should be running, read fresh each request
@@ -363,7 +497,7 @@ async fn handle_snapshot(
     };
     // Save the (possibly partial) composite live; the final frame of the final
     // tile also gets a timestamped copy.
-    let _ = composite.save("snapshots/composite-latest.png");
+    let _ = composite.save(COMPOSITE_LATEST_PATH);
     let last = qx + 1 == gx && qy + 1 == gy && f + 1 == nf;
     if last {
         let _ = composite.save(format!("snapshots/{}-composite.png", ts));
