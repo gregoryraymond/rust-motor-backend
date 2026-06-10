@@ -332,6 +332,10 @@ async fn handle_snapshot(
     let gy: u32 = query.get("gy").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
     let qx: u32 = query.get("qx").and_then(|s| s.parse().ok()).unwrap_or(0);
     let qy: u32 = query.get("qy").and_then(|s| s.parse().ok()).unwrap_or(0);
+    // Frame index / count when the device sends several frames per tile to be
+    // averaged (noise reduction). Default f=0, nf=1 (a single frame).
+    let f: u32 = query.get("f").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let nf: u32 = query.get("nf").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
 
     // Always save the individual tile/frame PNG (handy for debugging).
     if let Err(e) = img.save(format!("snapshots/{}.png", ts)) {
@@ -350,17 +354,17 @@ async fn handle_snapshot(
         ));
     }
 
-    // Tiled mode: place this tile into the shared composite canvas.
-    let Some(composite) = place_tile(&img, gx, gy, qx, qy, w, h) else {
+    // Tiled mode: average this frame into the tile's slot of the composite canvas.
+    let Some(composite) = place_tile(&img, gx, gy, qx, qy, w, h, f) else {
         return Ok(plain_response(
             warp::http::StatusCode::OK,
             format!("saved tile {}.png but qx={} qy={} out of {}x{} grid", ts, qx, qy, gx, gy),
         ));
     };
-    // Save the (possibly partial) composite live; the final tile also gets a
-    // timestamped copy.
+    // Save the (possibly partial) composite live; the final frame of the final
+    // tile also gets a timestamped copy.
     let _ = composite.save("snapshots/composite-latest.png");
-    let last = qx + 1 == gx && qy + 1 == gy;
+    let last = qx + 1 == gx && qy + 1 == gy && f + 1 == nf;
     if last {
         let _ = composite.save(format!("snapshots/{}-composite.png", ts));
         log::info!("Saved composite {}-composite.png ({}x{})", ts, gx * w, gy * h);
@@ -368,8 +372,8 @@ async fn handle_snapshot(
     Ok(plain_response(
         warp::http::StatusCode::OK,
         format!(
-            "tile qx={} qy={} placed{}",
-            qx, qy,
+            "tile qx={} qy={} f={}/{} placed{}",
+            qx, qy, f, nf,
             if last { " — composite complete" } else { "" }
         ),
     ))
@@ -440,9 +444,11 @@ struct Composite {
 static COMPOSITE: std::sync::LazyLock<std::sync::Mutex<Option<Composite>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
-/// Place a tile into the shared composite canvas, returning the current canvas.
-/// A fresh canvas is started when the (0,0) tile arrives or the grid/tile size
-/// changes, so a new capture sweep overwrites the previous one cleanly.
+/// Average a tile frame into its slot of the shared composite canvas, returning
+/// the current canvas. `f` is the frame index within the tile: f=0 writes the
+/// slot, f>0 running-averages into it (slot = (slot*f + frame) / (f+1)). A fresh
+/// canvas is started when the very first frame (qx=qy=0, f=0) of a new sweep
+/// arrives or the grid/tile size changes.
 fn place_tile(
     tile: &image::RgbImage,
     gx: u32,
@@ -451,6 +457,7 @@ fn place_tile(
     qy: u32,
     w: u32,
     h: u32,
+    f: u32,
 ) -> Option<image::RgbImage> {
     if qx >= gx || qy >= gy {
         return None;
@@ -458,7 +465,11 @@ fn place_tile(
     let mut guard = COMPOSITE.lock().unwrap();
     let needs_new = match guard.as_ref() {
         Some(c) => {
-            c.gx != gx || c.gy != gy || c.tile_w != w || c.tile_h != h || (qx == 0 && qy == 0)
+            c.gx != gx
+                || c.gy != gy
+                || c.tile_w != w
+                || c.tile_h != h
+                || (qx == 0 && qy == 0 && f == 0)
         }
         None => true,
     };
@@ -474,8 +485,20 @@ fn place_tile(
     let c = guard.as_mut().unwrap();
     for ty in 0..h {
         for tx in 0..w {
-            let p = *tile.get_pixel(tx, ty);
-            c.img.put_pixel(qx * w + tx, qy * h + ty, p);
+            let p = tile.get_pixel(tx, ty).0;
+            let x = qx * w + tx;
+            let y = qy * h + ty;
+            let out = if f == 0 {
+                p
+            } else {
+                let old = c.img.get_pixel(x, y).0;
+                [
+                    ((old[0] as u32 * f + p[0] as u32) / (f + 1)) as u8,
+                    ((old[1] as u32 * f + p[1] as u32) / (f + 1)) as u8,
+                    ((old[2] as u32 * f + p[2] as u32) / (f + 1)) as u8,
+                ]
+            };
+            c.img.put_pixel(x, y, image::Rgb(out));
         }
     }
     Some(c.img.clone())
