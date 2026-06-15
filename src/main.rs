@@ -1,6 +1,7 @@
 #![deny(warnings)]
 
 use std::{collections::HashMap};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 
 use log::LevelFilter;
@@ -24,6 +25,104 @@ const FIRMWARE_BIN_PATH: &str = "firmware/rust-motor.bin";
 const FIRMWARE_VERSION_PATH: &str = "firmware/version.txt";
 /// Path to the hex-encoded Ed25519 signature of the firmware image.
 const FIRMWARE_SIG_PATH: &str = "firmware/rust-motor.sig";
+
+/// Minimal viewer page served at `GET /`: shows the latest snapshot
+/// (`/latest.png`) and auto-refreshes it client-side every few seconds.
+const INDEX_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rust-motor — latest snapshot</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd;
+    font-family: system-ui, -apple-system, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 12px; }
+  h1 { font-size: 1rem; font-weight: 500; margin: 0; color: #888;
+    letter-spacing: .05em; }
+  #shot { max-width: 96vw; max-height: 85vh; image-rendering: pixelated;
+    border-radius: 6px; box-shadow: 0 4px 24px rgba(0,0,0,.6);
+    background: #000; min-width: 240px; min-height: 160px; }
+  #status { font-size: .8rem; color: #666; }
+  #controls { display: flex; align-items: center; gap: 10px; font-size: .8rem; }
+  #controls button { background: #222; color: #ddd; border: 1px solid #444;
+    border-radius: 5px; padding: 5px 12px; cursor: pointer; font: inherit; }
+  #controls button:hover { background: #2c2c2c; }
+  #mode { color: #6ad06a; font-weight: 600; }
+  #controls button.active { border-color: #6ad06a; color: #6ad06a; }
+</style>
+</head>
+<body>
+  <h1>rust-motor — latest snapshot</h1>
+  <img id="shot" alt="latest snapshot">
+  <div id="status">loading…</div>
+  <div id="controls">
+    <span>mode: <span id="mode">…</span></span>
+    <button data-mode="normal">normal</button>
+    <button data-mode="testmode">test (up/down + snap)</button>
+    <button data-mode="motortest">motor test (loop)</button>
+  </div>
+<script>
+  const img = document.getElementById('shot');
+  const status = document.getElementById('status');
+  const mode = document.getElementById('mode');
+  const REFRESH_MS = 3000;
+  function reload() {
+    const next = new Image();
+    next.onload = () => {
+      img.src = next.src;
+      status.textContent = 'updated ' + new Date().toLocaleTimeString();
+    };
+    next.onerror = () => { status.textContent = 'waiting for first snapshot…'; };
+    next.src = '/latest.png?t=' + Date.now();
+  }
+  const buttons = [...document.querySelectorAll('#controls button')];
+  async function refreshMode() {
+    try {
+      const m = (await (await fetch('/mode')).text()).trim();
+      mode.textContent = m;
+      buttons.forEach(b => b.classList.toggle('active', b.dataset.mode === m));
+    } catch { mode.textContent = '?'; }
+  }
+  async function setMode(m) {
+    try { await fetch('/mode?set=' + m, { method: 'POST' }); } catch {}
+    refreshMode();
+  }
+  buttons.forEach(b => b.onclick = () => setMode(b.dataset.mode));
+  reload();
+  refreshMode();
+  setInterval(reload, REFRESH_MS);
+  setInterval(refreshMode, 5000);
+</script>
+</body>
+</html>
+"#;
+
+/// Server-controlled operating mode reported to the device via `GET /actions`.
+/// 0 = normal, 1 = testmode (motor up/down + snapshot each wake), 2 = motortest
+/// (continuous motor up/down loop). In-memory only, so it resets to "normal" if the
+/// backend restarts (the device falls back to normal on its next poll).
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Map the stored mode byte to the token the device's `/actions` parser expects.
+fn mode_str(m: u8) -> &'static str {
+    match m {
+        1 => "testmode",
+        2 => "motortest",
+        _ => "normal",
+    }
+}
+
+/// Parse a mode token into its byte; unknown tokens fall back to normal (0).
+fn mode_from_str(s: &str) -> u8 {
+    match s {
+        "testmode" => 1,
+        "motortest" => 2,
+        _ => 0,
+    }
+}
 
 /// Rejection raised when an upload request fails Basic authentication.
 #[derive(Debug)]
@@ -167,6 +266,20 @@ async fn main() {
         .and(warp::get())
         .and_then(handle_latest_png);
 
+    // User-facing: a minimal HTML page at / that shows latest.png and refreshes it.
+    let index_endpoint = warp::path::end()
+        .and(warp::get())
+        .and_then(handle_index);
+
+    // User-facing: set/read the device mode (POST ?set=normal|testmode|motortest / GET).
+    let set_mode_endpoint = warp::path!("mode")
+        .and(warp::post())
+        .and(warp::query::<HashMap<String, String>>())
+        .and_then(handle_set_mode);
+    let get_mode_endpoint = warp::path!("mode")
+        .and(warp::get())
+        .and_then(handle_get_mode);
+
     let cors = warp::cors()
         .allow_any_origin()
         .allow_methods(vec!["GET", "POST", "PUT", "DELETE", "OPTIONS"])
@@ -182,6 +295,9 @@ async fn main() {
         .or(firmware_upload_endpoint)
         .or(snapshot_endpoint)
         .or(latest_png_endpoint)
+        .or(index_endpoint)
+        .or(set_mode_endpoint)
+        .or(get_mode_endpoint)
         .or(options)
         .with(cors)
         .recover(handle_rejection);
@@ -224,7 +340,24 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Rejection> {
 }
 
 async fn handle_queued_actions() -> Result<impl Reply, Rejection> {
-    Ok(warp::reply::with_status("", warp::http::StatusCode::OK))
+    // Report the current mode token to the device, which acts on it each wake.
+    let body = mode_str(MODE.load(Ordering::Relaxed));
+    Ok(plain_response(warp::http::StatusCode::OK, body.to_string()))
+}
+
+/// Set the device mode: `POST /mode?set=normal|testmode|motortest`. Open (no auth)
+/// so the viewer page's buttons can hit it on the LAN.
+async fn handle_set_mode(query: HashMap<String, String>) -> Result<impl Reply, Rejection> {
+    let m = mode_from_str(query.get("set").map(|s| s.as_str()).unwrap_or("normal"));
+    MODE.store(m, Ordering::Relaxed);
+    log::info!("Mode set to {}", mode_str(m));
+    Ok(plain_response(warp::http::StatusCode::OK, mode_str(m).to_string()))
+}
+
+/// Report the current mode as plain text for the page.
+async fn handle_get_mode() -> Result<impl Reply, Rejection> {
+    let body = mode_str(MODE.load(Ordering::Relaxed));
+    Ok(plain_response(warp::http::StatusCode::OK, body.to_string()))
 }
 
 /// Most recent telemetry map received on `POST /status`, shared so the overlay
@@ -371,6 +504,17 @@ fn render_latest_overlay() -> Option<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
     Some(buf.into_inner())
+}
+
+/// Serve the minimal viewer page that displays and auto-refreshes latest.png.
+async fn handle_index() -> Result<impl Reply, Rejection> {
+    let response = warp::http::Response::builder()
+        .status(warp::http::StatusCode::OK)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(INDEX_HTML)
+        .unwrap();
+    Ok(response)
 }
 
 /// Render the latest snapshot with the status overlay and serve it as a PNG.
